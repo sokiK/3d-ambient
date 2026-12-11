@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 新しいファイルの先頭コメント。作成者名と日付を入れない（例：//  Foo.swift ⏎ //  3D Ambient） -->
+	<key>FILEHEADER</key>
+	<string>  ___FILENAME___
+//  3D Ambient</string>
+</dict>
+</plist>

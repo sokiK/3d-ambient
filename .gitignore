@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Xcode
+xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+
+# 配布用の書き出し
+*.xcarchive
+*.dmg
+*.zip
+dist/
+
+# 署名・公証の秘密情報（絶対にコミットしない）
+*.p12
+*.cer
+*.p8
+*.mobileprovision
+*.provisionprofile
+*_private_key*
+.env
