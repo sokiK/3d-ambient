@@ -6,6 +6,9 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import os
+
+private let rendererLog = Logger(subsystem: "jp.portal-21.3da", category: "renderer")
 
 final class SpatialRenderer {
     let engine = AVAudioEngine()
@@ -21,8 +24,14 @@ final class SpatialRenderer {
     let feeder: StereoFeeder
     private var speakers: [AVAudioSourceNode] = []   // index は StereoFeeder のチャンネル順
 
+    /// 今生きている SpatialRenderer の数（メインスレッドからのみ触る）。
+    /// 正しく解放されていれば、動作中でも 1 以下のまま増えない。
+    nonisolated(unsafe) private(set) static var liveCount = 0
+
     init(sampleRate: Double) {
         feeder = StereoFeeder(sampleRate: sampleRate)
+        SpatialRenderer.liveCount += 1
+        rendererLog.info("SpatialRenderer 作成（生存数 \(SpatialRenderer.liveCount, privacy: .public)）")
         engine.attach(environment)
         engine.attach(equalizer)
         engine.attach(limiter)
@@ -65,6 +74,12 @@ final class SpatialRenderer {
             b.gain = 0
             b.bypass = true
         }
+    }
+
+    deinit {
+        engine.stop()
+        SpatialRenderer.liveCount -= 1
+        rendererLog.info("SpatialRenderer 解放（生存数 \(SpatialRenderer.liveCount, privacy: .public)）")
     }
 
     func start() throws {

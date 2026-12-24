@@ -151,6 +151,25 @@ final class StereoFeeder: @unchecked Sendable {
         }
     }
 
+    /// 使い回す前に状態をすべて初期化する（エンジンとタップが止まっているときに呼ぶこと）
+    func resetForReuse() {
+        lock.withLockUnchecked {
+            writePos = 0
+            readPos = 0
+            lastSoundPos = 0
+            underruns = 0
+        }
+        produced = 0
+        for ch in 0..<StereoFeeder.channelCount {
+            readIndex[ch] = 0
+            outRings[ch].update(repeating: 0, count: outCapacity)
+        }
+        delayLine.update(repeating: 0, count: delayCapacity)
+        delayWrite = 0
+        lowpassState = 0
+        resetPending = true   // センター抽出の内部状態も次のブロックで消す
+    }
+
     /// 休止から再開するとき、溜まった古い音を捨てる
     func flush() {
         lock.withLockUnchecked {

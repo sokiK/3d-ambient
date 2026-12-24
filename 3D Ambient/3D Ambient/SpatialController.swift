@@ -15,6 +15,9 @@ import CoreAudio
 import AVFAudio
 import AppKit
 import ServiceManagement
+import os
+
+private let controllerLog = Logger(subsystem: "jp.portal-21.3da", category: "controller")
 
 enum RunState {
     case off, waiting, active, idle
@@ -96,6 +99,22 @@ final class SpatialController: ObservableObject {
     private var outputListener: AudioObjectPropertyListenerBlock?
     private var engineObserver: NSObjectProtocol?
 
+    // 作り直しを減らすための使い回し
+    //  休止→待機→動作のたびに AVAudioEngine＋HRTF を作り直すと重く、メモリも増えやすいので、
+    //  出力デバイスとサンプルレートが同じなら、止めておいた SpatialRenderer をそのまま使う。
+    private var rendererDevice: AudioDeviceID = .unknown
+    private var spareRenderer: SpatialRenderer?
+    private var spareRendererDevice: AudioDeviceID = .unknown
+    private var activationCount = 0
+
+    // 出力デバイス変更の通知は短時間に何度も来るので、作り直しまで少し待つ
+    private static let restartHoldSeconds: TimeInterval = 0.8
+    private var restartHoldUntil: Date?
+
+    // Core Audio への問い合わせ（coreaudiod との通信で止まることがある）はメインスレッドの外で行う
+    private let probeQueue = DispatchQueue(label: "3DAmbient.probe", qos: .utility)
+    private var probeInFlight = false
+
     init() {
         // 頭の向き：左右の首振り（ヨー）だけを、向きを反転して反映する
         // （うなずき・首かしげは反映しない。実機で確認した正しい向きに固定）
@@ -120,6 +139,18 @@ final class SpatialController: ObservableObject {
                 self?.start()
             }
         }
+    }
+
+    // MARK: 表示の更新
+    //  @Published は同じ値を代入しても変更を通知し、設定画面が丸ごと描き直される。
+    //  値が変わったときだけ代入する。
+
+    private func setStatus(_ text: String) {
+        if status != text { status = text }
+    }
+
+    private func setLatencyText(_ text: String) {
+        if latencyText != text { latencyText = text }
     }
 
     // MARK: 操作
@@ -156,10 +187,10 @@ final class SpatialController: ObservableObject {
 
     /// 許可されていないことを知らせるアラート
     private func showPermissionAlert() {
-        teardown()
+        teardown(discardRenderer: true, reason: "録音の許可なし")
         stopMonitoring()
         state = .off
-        status = "停止中：システムオーディオ録音が許可されていません"
+        setStatus("停止中：システムオーディオ録音が許可されていません")
 
         NSApplication.shared.activate()   // メニューバーアプリなので、アラートを前面に出す
         let alert = NSAlert()
@@ -174,11 +205,11 @@ final class SpatialController: ObservableObject {
     }
 
     func stop() {
-        teardown()
+        teardown(discardRenderer: true, reason: "停止")
         stopMonitoring()
         state = .off
-        status = "停止中"
-        latencyText = "—"
+        setStatus("停止中")
+        setLatencyText("—")
     }
 
     func recenter() {
@@ -200,7 +231,7 @@ final class SpatialController: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            status = "ログイン項目の設定に失敗しました：\(error.localizedDescription)"
+            setStatus("ログイン項目の設定に失敗しました：\(error.localizedDescription)")
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
@@ -216,7 +247,7 @@ final class SpatialController: ObservableObject {
 
         // 既定の出力デバイスが変わったら（AirPods が iPhone に移った等）通知を受ける
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor in self?.outputDeviceChanged() }
+            Task { @MainActor in self?.outputDeviceChanged(reason: "既定の出力デバイスの変更通知") }
         }
         AudioObjectAddPropertyListenerBlock(AudioObjectID.system, &outputAddress, DispatchQueue.main, block)
         outputListener = block
@@ -231,38 +262,63 @@ final class SpatialController: ObservableObject {
         outputListener = nil
     }
 
-    private func outputDeviceChanged() {
+    /// 出力デバイスや AVAudioEngine の構成が変わった。
+    /// 音はすぐ止めるが、通知は短時間に何度も来ることがあるので、作り直しは少し待ってから（restartHoldSeconds）。
+    /// 構成が変わったエンジンは使い回さずに捨てる。
+    private func outputDeviceChanged(reason: String) {
+        controllerLog.info("\(reason, privacy: .public)（状態: \(self.state.label, privacy: .public)、取っておいたエンジン: \(self.spareRenderer == nil ? "なし" : "あり→破棄", privacy: .public)）")
+        // 取っておいたエンジンは、待機中でも出力が変わった時点で使えなくなる
+        spareRenderer = nil
+        spareRendererDevice = .unknown
         guard state == .active || state == .idle else { return }
-        teardown()
+        teardown(discardRenderer: true, reason: reason)
         state = .waiting
+        restartHoldUntil = Date().addingTimeInterval(Self.restartHoldSeconds)
         poll()
     }
 
-    /// 0.25 秒ごとに状態を見直す
+    /// 0.25 秒ごとに状態を見直す。
+    /// Core Audio への問い合わせはバックグラウンドで行い、結果をメインスレッドで判定する
     private func poll() {
-        guard state != .off else { return }
+        guard state != .off, !probeInFlight else { return }
+        probeInFlight = true
+        let airPodsOnly = settings.airPodsOnly
+        probeQueue.async { [weak self] in
+            let outputOK = !airPodsOnly || ChromeAudioTap.defaultOutputIsAirPods()
+            let chromeOutputting = ChromeAudioTap.isChromeOutputting()
+            let outputName = outputOK ? "" : ChromeAudioTap.defaultOutputName()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.probeInFlight = false
+                self.evaluate(outputOK: outputOK, chromeOutputting: chromeOutputting, outputName: outputName)
+            }
+        }
+    }
 
-        let outputOK = !settings.airPodsOnly || ChromeAudioTap.defaultOutputIsAirPods()
-        let chromeOutputting = ChromeAudioTap.isChromeOutputting()
+    private func evaluate(outputOK: Bool, chromeOutputting: Bool, outputName: String) {
+        guard state != .off else { return }
 
         switch state {
         case .off:
             return
 
         case .waiting:
-            latencyText = "—"
+            setLatencyText("—")
             if !outputOK {
-                let name = ChromeAudioTap.defaultOutputName()
-                status = "待機中：現在の出力先：\(name.isEmpty ? "不明" : name)"
+                let name = outputName
+                setStatus("待機中：現在の出力先：\(name.isEmpty ? "不明" : name)")
             } else if !chromeOutputting {
-                status = "待機中：Chromeで動画や音声を再生すると開始します"
+                setStatus("待機中：Chromeで動画や音声を再生すると開始します")
+            } else if let hold = restartHoldUntil, Date() < hold {
+                // 出力デバイスが変わった直後。通知が落ち着くまで待つ
             } else {
+                restartHoldUntil = nil
                 activate()
             }
 
         case .active, .idle:
             if !outputOK {
-                teardown(); state = .waiting; poll(); return
+                teardown(reason: "出力先がAirPods以外になった"); state = .waiting; poll(); return
             }
 
             guard let renderer else { return }
@@ -272,7 +328,7 @@ final class SpatialController: ObservableObject {
             if chromeOutputting || !silentNow {
                 chromeSilentSince = nil
             } else if let since = chromeSilentSince {
-                if Date().timeIntervalSince(since) > 2 { teardown(); state = .waiting; poll(); return }
+                if Date().timeIntervalSince(since) > 2 { teardown(reason: "Chromeの音声が止まった"); state = .waiting; poll(); return }
             } else {
                 chromeSilentSince = Date()
             }
@@ -282,7 +338,7 @@ final class SpatialController: ObservableObject {
             // タップだけの集約デバイスで音が届かない環境なら、出力デバイスをクロックに含めて作り直す
             if !usingOutputClock, elapsed > 1.5, renderer.feeder.framesWritten == 0 {
                 tapOnlyDoesNotWork = true
-                teardown()
+                teardown(reason: "タップの音が届かないので作り直し")
                 activate()
                 return
             }
@@ -352,7 +408,7 @@ final class SpatialController: ObservableObject {
             let buffered = renderer.feeder.bufferedMs
             let processing = renderer.feeder.processingMs
             let mode = settings.autoLatency ? "自動（目標 \(Int(autoTargetMs))ms）" : "手動"
-            latencyText = "追加遅延 約\(Int(buffered + processing))ms（バッファ \(Int(buffered)) ＋ 処理 \(Int(processing))）・\(mode)"
+            setLatencyText("追加遅延 約\(Int(buffered + processing))ms（バッファ \(Int(buffered)) ＋ 処理 \(Int(processing))）・\(mode)")
         }
     }
 
@@ -367,7 +423,19 @@ final class SpatialController: ObservableObject {
             usingOutputClock = tapOnlyDoesNotWork
             let format = try tap.prepare(processes: processes, useOutputClock: usingOutputClock)
 
-            let renderer = SpatialRenderer(sampleRate: format.mSampleRate)
+            // 出力デバイスとサンプルレートが同じなら、止めておいたものを使い回す
+            let device = ChromeAudioTap.defaultOutputDevice()
+            let renderer: SpatialRenderer
+            if let spare = spareRenderer, spare.feeder.sampleRate == format.mSampleRate, spareRendererDevice == device {
+                spare.feeder.resetForReuse()
+                renderer = spare
+            } else {
+                renderer = SpatialRenderer(sampleRate: format.mSampleRate)
+            }
+            spareRenderer = nil
+            spareRendererDevice = .unknown
+            activationCount += 1
+            controllerLog.info("開始 \(self.activationCount, privacy: .public) 回目（SpatialRenderer 生存数 \(SpatialRenderer.liveCount, privacy: .public)）")
             renderer.apply(settings)
             try renderer.start()
 
@@ -382,22 +450,23 @@ final class SpatialController: ObservableObject {
             engineObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: renderer.engine, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.outputDeviceChanged() }
+                Task { @MainActor in self?.outputDeviceChanged(reason: "AVAudioEngineの構成変更通知") }
             }
 
             self.tap = tap
             self.renderer = renderer
+            self.rendererDevice = device
             applyLatencyTarget()
             activatedAt = Date()
             chromeSilentSince = nil
             state = .active
-            status = "動作中：空間化しています"
+            setStatus("動作中：空間化しています")
             applyHeadTracking()
         } catch {
-            teardown()
+            teardown(discardRenderer: true, reason: "開始エラー")
             stopMonitoring()
             state = .off
-            status = error.localizedDescription
+            setStatus(error.localizedDescription)
         }
     }
 
@@ -406,7 +475,7 @@ final class SpatialController: ObservableObject {
         tracker.stop()
         renderer?.stop()
         state = .idle
-        status = "休止中：無音のため出力を止めています"
+        setStatus("休止中：無音のため出力を止めています")
     }
 
     private func resumeOutput() {
@@ -415,10 +484,10 @@ final class SpatialController: ObservableObject {
         do {
             try renderer.start()
             state = .active
-            status = "動作中"
+            setStatus("動作中")
             applyHeadTracking()
         } catch {
-            teardown()
+            teardown(discardRenderer: true, reason: "再開エラー")
             state = .waiting
         }
     }
@@ -468,14 +537,28 @@ final class SpatialController: ObservableObject {
         }
     }
 
-    private func teardown() {
+    /// タップとエンジンを止める。
+    /// discardRenderer = false：エンジン（SpatialRenderer）は止めて取っておき、次の開始で使い回す
+    /// discardRenderer = true ：取っておいたものも含めて捨てる（停止・エラー・出力構成の変更時）
+    private func teardown(discardRenderer: Bool = false, reason: String) {
+        if tap != nil || renderer != nil || (discardRenderer && spareRenderer != nil) {
+            controllerLog.info("片付け：\(reason, privacy: .public)（エンジンは\(discardRenderer ? "破棄" : "取っておく", privacy: .public)）")
+        }
         tracker.stop()
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
         engineObserver = nil
         tap?.stop()
         renderer?.stop()
+        if discardRenderer {
+            spareRenderer = nil
+            spareRendererDevice = .unknown
+        } else if let renderer {
+            spareRenderer = renderer
+            spareRendererDevice = rendererDevice
+        }
         tap = nil
         renderer = nil
+        rendererDevice = .unknown
         chromeSilentSince = nil
     }
 
